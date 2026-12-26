@@ -3798,6 +3798,9 @@ fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&Held>) -
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let Some(Held(held, rules)) = replaced else { return Ok(()) };
     let mode = held.mode() & 0o777;
+    // First: the copy it makes also gives the new file a group, which need not be the old one's.
+    #[cfg(target_os = "macos")]
+    take_on(file, old, held)?;
     let ours = file.metadata()?;
     // Another account's file gets its owner back where this account may give files away. Where it may not,
     // the new file is this account's, as after a session save, with the old group and mode.
@@ -3809,8 +3812,6 @@ fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&Held>) -
     if !same_group && group_has_more_than_others(mode) {
         return Err(std::io::Error::other(GROUP_NOT_KEPT));
     }
-    #[cfg(target_os = "macos")]
-    take_on(file, old, held)?;
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     keep_access_rules(file, old, rules, same_group)
 }
@@ -3840,9 +3841,13 @@ fn take_on(file: &std::fs::File, old: &Path, held: &std::fs::Metadata) -> std::i
     use std::io::Seek as _;
     use std::os::fd::AsRawFd as _;
     use std::os::macos::fs::FileTimesExt as _;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     const QUARANTINE: &str = "com.apple.quarantine";
     let mut old = std::fs::File::open(old)?;
+    let found = old.metadata()?;
+    if (found.dev(), found.ino()) != (held.dev(), held.ino()) {
+        return Err(changed_meanwhile());
+    }
     old.seek(std::io::SeekFrom::End(0))?;
     let copy = |from: &std::fs::File, to: &std::fs::File| -> std::io::Result<()> {
         std::fs::copy(format!("/dev/fd/{}", from.as_raw_fd()), format!("/dev/fd/{}", to.as_raw_fd()))?;
@@ -3866,11 +3871,13 @@ fn take_on(file: &std::fs::File, old: &Path, held: &std::fs::Metadata) -> std::i
         Ok(()) | Err(Errno::NOATTR | Errno::NOTSUP) => {}
         Err(err) => return Err(err.into()),
     }
-    // The copy brings the date of the last change, and a creation date no later than that. A volume
-    // that keeps no creation date is no reason to refuse the save.
+    // The copy brings the old date of the last change, which would stay on a file nothing is written to, and a
+    // creation date no later than that. A volume that keeps no creation date is no reason to refuse the save.
+    let mut times = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
     if let Ok(created) = held.created() {
-        let _ = file.set_times(std::fs::FileTimes::new().set_created(created));
+        times = times.set_created(created);
     }
+    let _ = file.set_times(times);
     Ok(())
 }
 
@@ -3894,8 +3901,9 @@ fn access_rules(file: &Path) -> std::io::Result<Vec<Option<Vec<u8>>>> {
 }
 
 /// No safe call reads an access list on macOS. Changing it moves the file's time of last change,
-/// which stands for it here, so a change to anything else about the file counts too. On a network
-/// volume that time says nothing: the server may still move it for a file just written.
+/// which stands for it here, so a change to anything else about the file counts too. A volume that
+/// keeps whole seconds (Mac OS Extended) doesn't show a change made in the second the file was opened
+/// in. On a network volume that time says nothing: the server may still move it for a file just written.
 #[cfg(target_os = "macos")]
 fn access_rules(file: &Path) -> std::io::Result<Vec<Option<Vec<u8>>>> {
     use std::os::unix::fs::MetadataExt as _;
@@ -6214,13 +6222,14 @@ mod export_replacement_tests {
                 assert!(tool(line, path), "{line:?}");
             }
             let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-            std::fs::File::open(path).unwrap().set_times(std::fs::FileTimes::new().set_created(long_ago)).unwrap();
+            std::fs::File::open(path).unwrap().set_times(std::fs::FileTimes::new().set_created(long_ago).set_modified(long_ago)).unwrap();
             let (before, found) = (carried(path), std::fs::metadata(path).unwrap());
             assert!(before.len() >= 4, "{before:?}");
             // It stays private until the caller gives it the mode, when it has the whole list.
             let (tmp, part) = new_beside(path).unwrap();
             take_on(&part, path, &found).unwrap();
             assert_eq!((part.metadata().unwrap().mode() & 0o777, part.metadata().unwrap().len()), (0o600, 0));
+            assert!(part.metadata().unwrap().modified().unwrap() > found.modified().unwrap(), "it changes now, also if nothing is written to it");
             assert_eq!(carried(&tmp), before);
             std::fs::remove_file(&tmp).unwrap();
             replace_resolved(path, Some(&found), b"new", false, |file, bytes| {
@@ -6236,7 +6245,6 @@ mod export_replacement_tests {
             // Compressed is what its bytes were (`UF_COMPRESSED`), not what it is.
             assert_eq!(now.st_flags(), found.st_flags() & !0x20);
             assert_eq!(now.created().unwrap(), long_ago);
-            assert!(now.modified().unwrap() >= found.modified().unwrap());
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temporary file is left");
         std::fs::remove_dir_all(dir).unwrap();
@@ -6249,36 +6257,44 @@ mod export_replacement_tests {
     fn a_file_of_another_group_is_replaced_only_if_that_group_has_no_more_access() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let dir = scratch("macos-other-group");
-        let (path, probe) = (dir.join("existing.mid"), dir.join("probe"));
-        // A new file has its folder's group, and few users are in that of /tmp. Moving it keeps the group.
-        let made = Path::new("/tmp").join(format!("sc-other-group-{}", std::process::id()));
-        std::fs::write(&made, b"old contents").unwrap();
+        // What is made in a folder has its group, and few users are in that of /tmp. Moving a file keeps its group.
+        let shared = Path::new("/tmp").join(format!("sc-other-group-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&shared);
+        std::fs::create_dir(&shared).unwrap();
+        let (made, probe) = (shared.join("made"), dir.join("probe"));
         std::fs::write(&probe, b"").unwrap();
-        let theirs = std::fs::metadata(&made).unwrap().gid();
+        let theirs = std::fs::metadata(&shared).unwrap().gid();
         if std::fs::metadata(&probe).unwrap().gid() == theirs || std::os::unix::fs::chown(&probe, None, Some(theirs)).is_ok() {
             eprintln!("this user is in the group of /tmp; skipping");
-            let _ = (std::fs::remove_file(made), std::fs::remove_dir_all(dir));
+            let _ = (std::fs::remove_dir_all(shared), std::fs::remove_dir_all(dir));
             return;
         }
         std::fs::remove_file(&probe).unwrap();
-        std::fs::rename(&made, &path).unwrap();
-        assert!(tool(&["chmod", "+a", "_www allow read"], &path) && tool(&["xattr", "-w", "com.apple.metadata:_kMDItemUserTags", "a tag"], &path));
-        let (before, name) = (carried(&path), path.to_str().unwrap());
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
-        for refused in [check_export_target(name), write_file(name, b"new")] {
-            assert!(refused.is_err_and(|e| e.to_string().contains(GROUP_NOT_KEPT)));
-            assert_eq!(std::fs::read(&path).unwrap(), b"old contents");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left beside it");
+        // Also where a new file starts with the old one's group, which the system's copy then takes from it.
+        for folder in [&dir, &shared] {
+            let path = folder.join("existing.mid");
+            std::fs::write(&made, b"old contents").unwrap();
+            std::fs::rename(&made, &path).unwrap();
+            assert!(
+                tool(&["chmod", "+a", "_www allow read"], &path) && tool(&["xattr", "-w", "com.apple.metadata:_kMDItemUserTags", "a tag"], &path)
+            );
+            let (before, name) = (carried(&path), path.to_str().unwrap());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+            for refused in [check_export_target(name), write_file(name, b"new")] {
+                assert!(refused.is_err_and(|e| e.to_string().contains(GROUP_NOT_KEPT)), "{name}");
+                assert_eq!((std::fs::read(&path).unwrap().as_slice(), std::fs::metadata(&path).unwrap().gid()), (&b"old contents"[..], theirs));
+                assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1, "nothing is left beside it");
+            }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            check_export_target(name).unwrap();
+            write_file(name, b"new").unwrap();
+            let now = std::fs::metadata(&path).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            assert_eq!((carried(&path), now.mode() & 0o777), (before, 0o644));
+            assert_ne!(now.gid(), theirs);
+            assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1, "no temporary file is left");
+            std::fs::remove_dir_all(folder).unwrap();
         }
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        check_export_target(name).unwrap();
-        write_file(name, b"new").unwrap();
-        let now = std::fs::metadata(&path).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"new");
-        assert_eq!((carried(&path), now.mode() & 0o777), (before, 0o644));
-        assert_ne!(now.gid(), theirs);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
-        std::fs::remove_dir_all(dir).unwrap();
     }
     /// macOS: a quarantine mark the system puts on the new file doesn't stay when the old one had none.
     #[cfg(target_os = "macos")]
