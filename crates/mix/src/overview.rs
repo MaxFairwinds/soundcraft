@@ -4,6 +4,7 @@
 
 use crate::OVERVIEW_FRAMES;
 use craft_audio::peak_file::{PeakBucket, PeakBuilder, PeakFile, PeakFileError, PeakLevels, PeakOptions, SourceIdentity};
+use soundcraft_dsp::offline::SrcQuality;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -97,6 +98,8 @@ pub struct RecordedOverview {
 struct Recorded {
     path: PathBuf,
     source: SourceIdentity,
+    /// What the file's audio was converted at, when the overview is at another rate than the file.
+    converted: Option<SrcQuality>,
     overview: Overview,
 }
 
@@ -131,8 +134,9 @@ impl RecordedOverview {
     }
 
     /// Keeps it for placing the file at `path`, which is closed and holds these frames, until
-    /// [`forget_recorded`].
-    pub fn keep(self, path: &Path, rate: u32) {
+    /// [`forget_recorded`]. `rate` is the rate of the frames, `converted` what they were converted to
+    /// it at when the file is at another.
+    pub fn keep(self, path: &Path, rate: u32, converted: Option<SrcQuality>) {
         let (channels, frames) = (self.channels, self.frames);
         // Nothing is left over when the frames end with a whole run, as in a take file that is full.
         let done = if self.part.frames() == 0 { Some(self) } else { self.close() };
@@ -143,19 +147,19 @@ impl RecordedOverview {
         let Some(source) = File::open(path).ok().and_then(|f| identity(&f, stamp(&f)?.1, rate, channels, frames)) else { return };
         let mut kept = RECORDED.lock().unwrap_or_else(PoisonError::into_inner);
         kept.retain(|r| r.path != path);
-        kept.push(Recorded { path: path.to_path_buf(), source, overview });
+        kept.push(Recorded { path: path.to_path_buf(), source, converted, overview });
     }
 }
 
 /// Takes the overview kept for the file at `path`, open as `file`, if the file is still as it was
-/// written.
-pub(crate) fn take_recorded(path: &Path, file: &File, rate: u32, channels: usize, frames: u64) -> Option<Overview> {
+/// written and its audio was converted at `converted` too.
+pub(crate) fn take_recorded(path: &Path, file: &File, rate: u32, channels: usize, frames: u64, converted: Option<SrcQuality>) -> Option<Overview> {
     let kept = {
         let mut all = RECORDED.lock().unwrap_or_else(PoisonError::into_inner);
         let at = all.iter().position(|r| r.path == path)?;
         all.swap_remove(at)
     };
-    (identity(file, stamp(file)?.1, rate, channels, frames)? == kept.source).then_some(kept.overview)
+    (converted == kept.converted && identity(file, stamp(file)?.1, rate, channels, frames)? == kept.source).then_some(kept.overview)
 }
 
 /// Lets go of the overviews still kept for the take files `paths`, once their take is placed: a
@@ -239,7 +243,7 @@ fn read(file: File, source: &SourceIdentity) -> Result<Overview, PeakFileError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{STREAM_BLOCK, StreamedAudio, open_streamed, open_streamed_audio, open_streamed_kept, streamed};
+    use crate::{STREAM_BLOCK, Scan, StreamedAudio, open_streamed, open_streamed_audio, open_streamed_kept, streamed};
     use craft_audio::{AudioBuffer, BitDepth, ByteSource, DecodeOptions, Decoder, EncodeFormat, EncodeOptions};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -340,10 +344,29 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let room = |st: &StreamedAudio| (st.overview()[0].len(), st.overview()[0].capacity(), st.power()[0].capacity());
         let scanned = built(&path);
-        samples.chunks(4_800).try_fold(RecordedOverview::new(1).unwrap(), |o, s| o.push(s)).unwrap().keep(&path, 48_000);
+        samples.chunks(4_800).try_fold(RecordedOverview::new(1).unwrap(), |o, s| o.push(s)).unwrap().keep(&path, 48_000, None);
         let recorded = built(&path);
         assert!(recorded.overview_loaded() && !scanned.overview_loaded());
         assert_eq!(room(&recorded), room(&scanned), "runs, room for their peaks, room for their power");
+    }
+
+    /// A take opened with a store that has no overview for it is built and saved, though one
+    /// summed up while it was recorded is kept: the next open finds it saved. Opened without a
+    /// store, it uses the recorded one.
+    #[test]
+    fn a_recorded_take_opened_with_a_store_is_saved_to_it() {
+        let dir = Scratch::new("recorded-saved");
+        let (path, saved) = (dir.0.join("take.wav"), dir.0.join("take.peaks"));
+        let samples: Vec<f32> = (0..48_000 * 10).map(|i| (i % 2_001) as f32 / 1_100.0 - 0.8).collect();
+        let mut bytes = craft_audio::wav_float_header(48_000, 1, samples.len() as u64).unwrap();
+        bytes.extend(samples.iter().flat_map(|v| v.to_le_bytes()));
+        std::fs::write(&path, bytes).unwrap();
+        samples.chunks(4_800).try_fold(RecordedOverview::new(1).unwrap(), |o, s| o.push(s)).unwrap().keep(&path, 48_000, None);
+        let first = open(&path, &saved);
+        assert!(!first.overview_loaded(), "a miss in the store is built");
+        assert!(open(&path, &saved).overview_loaded(), "and saved for the next open");
+        assert!(built(&path).overview_loaded(), "the recorded overview is still there for an open without a store");
+        forget_recorded(&[path]);
     }
 
     /// The take's bytes as its decoder reads them, counted.
@@ -370,7 +393,17 @@ mod tests {
             let source: Arc<dyn ByteSource + Send + Sync> = Arc::new(Counted(Arc::clone(&file), Arc::clone(&count)));
             let dec = Decoder::open(Arc::clone(&source), Some("wav"), &DecodeOptions::default()).unwrap();
             let keep = Keep { audio: &file, store: &saved };
-            open_streamed_audio(&path, 48_000, 0, source, Some("wav".into()), dec, Some(keep)).unwrap().unwrap();
+            open_streamed_audio(
+                &path,
+                48_000,
+                0,
+                source,
+                Some("wav".into()),
+                dec,
+                Scan { stop: &|| false, keep: Some(keep), recorded: None, convert: None },
+            )
+            .unwrap()
+            .unwrap();
             count.load(Ordering::Relaxed)
         };
         let audio = (FRAMES * 2 * 3) as u64;

@@ -83,7 +83,7 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
     // The file's audio before resampling, which a track preset finds the same file by in a session
     // at another rate (`track_more::file_fingerprint`): kept now, so saving one needn't decode it again.
     let own = super::track_more::file_identity(&buf.channels, buf.sample_rate);
-    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), MAX_SAMPLE_VALUES)
+    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), e.src_quality(), MAX_SAMPLE_VALUES)
         .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for a sample (ten minutes of 192 kHz stereo at most)"))))?;
     let channels = buf.num_channels();
     let s = e.session_mut();
@@ -437,6 +437,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// The preset's sample is found in a session that converted the file at any quality, not only
+    /// the one set now.
+    #[test]
+    fn a_preset_sample_is_found_at_any_conversion_quality() {
+        let d = dir("preset-quality");
+        let wav = d.join("tone.wav");
+        tone_wav(&wav, 440.0, 48_000, 0.5, 1);
+        let preset = d.join("seq.json").to_string_lossy().into_owned();
+        let mut a = Engine::default();
+        let t = instrument_track(&mut a);
+        a.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        let mut missing = Vec::new();
+        for quality in ["better", "low", "medium", "good", "best"] {
+            let mut b = Engine::default();
+            b.session_mut().sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+            b.execute("setup.src_quality", &json!({"quality": quality})).unwrap();
+            b.execute("file.import_audio", &json!({"path": wav.to_string_lossy()})).unwrap();
+            b.execute("setup.src_quality", &json!({"quality": "better"})).unwrap();
+            let u = instrument_track(&mut b);
+            let r = b.execute("track.load_preset", &json!({"path": preset, "tracks": [u.0]})).unwrap();
+            if r.get("missing_samples").is_some() {
+                missing.push(quality);
+            }
+        }
+        assert_eq!(missing, Vec::<&str>::new(), "the imported file is the preset's sample");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     /// A long take recorded at another rate than the session's plays from its file, converted. A
     /// preset finds that file too, and saved again from there it still names it at the file's rate.
     #[test]
@@ -458,7 +487,7 @@ mod tests {
         let vox = b.session().tracks.last().unwrap().id;
         crate::io::add_recording(&mut b, 0, vec![(vox, wav.clone())], None);
         let take = b.session().sources[0].id;
-        assert!(soundcraft_mix::streamed(b.session().pool.get(take).unwrap()).is_some_and(|st| st.converted()));
+        assert!(soundcraft_mix::streamed(b.session().pool.get(take).unwrap()).is_some_and(|st| st.converted().is_some()));
         let u = instrument_track(&mut b);
         let r = b.execute("track.load_preset", &json!({"path": presets[0], "tracks": [u.0]})).unwrap();
         assert_eq!(sample(&b, u), Some(take), "the take is found: {r}");
