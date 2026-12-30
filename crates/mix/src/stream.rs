@@ -946,18 +946,32 @@ impl Registry {
     /// The streams, for the audio thread: whichever copy is readable. A change that moves on to
     /// the other copy between two tries leaves the one before it readable, hence more than two.
     fn try_read(&self) -> Option<RwLockReadGuard<'_, Streams>> {
-        (0..VIEW_TRIES).find_map(|n| match self.copies[n & 1].try_read() {
-            Ok(streams) => Some(streams),
-            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
+        (0..VIEW_TRIES).find_map(|n| {
+            if n > 0 {
+                // As in [`StreamedAudio::reader`]: each try sees at least what the change did before the
+                // last one failed, however the processor orders its reads.
+                fence(Ordering::SeqCst);
+            }
+            match self.copies[n & 1].try_read() {
+                Ok(streams) => Some(streams),
+                Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            }
         })
+    }
+
+    /// Locks each copy in turn for `change`. The caller holds `changing`.
+    fn change(&self, mut change: impl FnMut(&mut Streams)) {
+        for copy in &self.copies {
+            // Pairs with the fence in `try_read`: a reader that finds this copy busy sees the other one free.
+            fence(Ordering::SeqCst);
+            change(&mut copy.write().unwrap_or_else(PoisonError::into_inner));
+        }
     }
 
     fn add(&self, stub: &Arc<SourceAudio>, st: &Arc<StreamedAudio>) {
         let _changing = lock(&self.changing);
-        for copy in &self.copies {
-            copy.write().unwrap_or_else(PoisonError::into_inner).push((Arc::downgrade(stub), Arc::clone(st)));
-        }
+        self.change(|streams| streams.push((Arc::downgrade(stub), Arc::clone(st))));
     }
 
     /// Releases the streams whose source was dropped. Their memory is freed here, with nothing
@@ -970,10 +984,7 @@ impl Registry {
         // (declared first, so it is freed last: closing a file on a slow drive holds up no other change)
         let mut gone: Streams = Vec::new();
         let _changing = lock(&self.changing);
-        for copy in &self.copies {
-            let mut streams = copy.write().unwrap_or_else(PoisonError::into_inner);
-            gone.extend(streams.extract_if(.., |(w, _)| w.strong_count() == 0));
-        }
+        self.change(|streams| gone.extend(streams.extract_if(.., |(w, _)| w.strong_count() == 0)));
     }
 }
 
